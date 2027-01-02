@@ -2,3 +2,5 @@ dist/
 build/
 *.egg-info/
 wave_python_sdk.egg-info/
+__pycache__/
+*.py[cod]
