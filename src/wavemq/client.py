@@ -49,6 +49,8 @@ from .protocol import (
     API_KEY_PING,
     API_KEY_PRODUCE,
     API_KEY_PRODUCE_BY_KEY,
+    VERSION_V0,
+    VERSION_V1,
     decode_commit_offset_response,
     decode_create_topic_response,
     decode_fetch_committed_response,
@@ -105,18 +107,34 @@ class _TcpTransport:
             except OSError:
                 pass
 
-    def request(self, api_key: int, payload: bytes) -> bytes:
+    def request(
+        self,
+        api_key: int,
+        payload: bytes,
+        *,
+        version: int = VERSION_V0,
+        timeout_override: float | None = None,
+    ) -> bytes:
         with self._lock:
             sock = self._ensure_socket()
             self._corr += 1
             correlation_id = self._corr
-            frame = encode_frame(api_key, correlation_id, payload)
+            frame = encode_frame(api_key, correlation_id, payload, version=version)
+            timeout_raised = timeout_override is not None and timeout_override > self._timeout
+            if timeout_raised:
+                sock.settimeout(timeout_override)
             try:
                 sock.sendall(frame)
                 resp_api_key, resp_corr, resp_payload = decode_frame(self._reader)
             except OSError as exc:
                 self.close()
                 raise WaveMQConnectionError("tcp request failed", broker=self._broker) from exc
+            finally:
+                if timeout_raised and self._sock is not None:
+                    try:
+                        self._sock.settimeout(self._timeout)
+                    except OSError:
+                        pass
 
             if resp_corr != correlation_id:
                 raise WaveMQProtocolError(
@@ -511,13 +529,26 @@ class WaveMQClient:
         partition: int,
         offset: int,
         max_bytes: int = 1_048_576,
+        max_wait_ms: int = 0,
     ) -> FetchResult:
+        if max_wait_ms < 0:
+            raise ValueError("max_wait_ms must be >= 0")
         if self._transport_name == "http":
             return self._transport.fetch(topic, partition, offset, max_bytes=max_bytes)
 
-        response = decode_fetch_response(
-            self._transport.request(API_KEY_FETCH, encode_fetch_request(topic, partition, offset, max_bytes))
-        )
+        if max_wait_ms > 0:
+            payload = encode_fetch_request(topic, partition, offset, max_bytes, max_wait_ms=max_wait_ms)
+            timeout_override = max(self._timeout, max_wait_ms / 1000.0 + 2.0)
+            raw = self._transport.request(
+                API_KEY_FETCH,
+                payload,
+                version=VERSION_V1,
+                timeout_override=timeout_override,
+            )
+        else:
+            payload = encode_fetch_request(topic, partition, offset, max_bytes)
+            raw = self._transport.request(API_KEY_FETCH, payload, version=VERSION_V0)
+        response = decode_fetch_response(raw)
         self._raise_for_error(response.error, f"fetch {topic}/{partition}")
         return FetchResult(records=response.records, high_watermark=response.high_watermark)
 
@@ -636,6 +667,7 @@ class WaveMQClient:
         max_messages: int = 0,
         poll_interval: float = 1.0,
         max_bytes: int = 1_048_576,
+        max_wait_ms: int = 0,
         commit: bool = True,
         stop_when_caught_up: bool = False,
         on_record: Callable[[Record], None] | None = None,
@@ -644,6 +676,8 @@ class WaveMQClient:
             raise ValueError("max_messages must be >= 0")
         if poll_interval < 0:
             raise ValueError("poll_interval must be >= 0")
+        if max_wait_ms < 0:
+            raise ValueError("max_wait_ms must be >= 0")
 
         if next_offset is None:
             next_offset = self.resolve_consume_offset(
@@ -659,10 +693,17 @@ class WaveMQClient:
         committed_offset: int | None = None
         high_watermark = -1
         collected: list[Record] = []
+        long_polling = self._transport_name == "tcp" and max_wait_ms > 0
 
         while max_messages <= 0 or len(collected) < max_messages:
             try:
-                fetched = self.fetch(topic, partition, next_offset, max_bytes=max_bytes)
+                fetched = self.fetch(
+                    topic,
+                    partition,
+                    next_offset,
+                    max_bytes=max_bytes,
+                    max_wait_ms=max_wait_ms,
+                )
             except WaveMQConnectionError:
                 time.sleep(poll_interval)
                 continue
@@ -673,7 +714,8 @@ class WaveMQClient:
             if not fetched.records:
                 if stop_when_caught_up and fetched.high_watermark >= 0 and next_offset > fetched.high_watermark:
                     break
-                time.sleep(poll_interval)
+                if not long_polling:
+                    time.sleep(poll_interval)
                 continue
 
             for record in visible:
@@ -695,7 +737,8 @@ class WaveMQClient:
             if stop_when_caught_up and high_watermark >= 0 and next_offset > high_watermark:
                 break
 
-            time.sleep(poll_interval)
+            if not long_polling:
+                time.sleep(poll_interval)
 
         return ConsumePollResult(
             records=tuple(collected),

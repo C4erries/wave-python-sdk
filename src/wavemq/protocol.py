@@ -28,7 +28,10 @@ API_KEY_METADATA = 6
 API_KEY_PING = 7
 API_KEY_PRODUCE_BY_KEY = 8
 
-CURRENT_VERSION = 0
+VERSION_V0 = 0
+VERSION_V1 = 1
+SUPPORTED_VERSIONS = (VERSION_V0, VERSION_V1)
+CURRENT_VERSION = VERSION_V0
 FRAME_HEADER_SIZE = 14
 MAX_FRAME_LENGTH = 16 << 20
 MAX_ITEM_COUNT = 100_000
@@ -88,21 +91,38 @@ class FetchCommittedResponseWire:
     error: int
 
 
-def encode_request_frame(api_key: int, correlation_id: int, payload: bytes) -> bytes:
-    return encode_frame(api_key, correlation_id, payload)
+def encode_request_frame(
+    api_key: int,
+    correlation_id: int,
+    payload: bytes,
+    version: int = CURRENT_VERSION,
+) -> bytes:
+    return encode_frame(api_key, correlation_id, payload, version=version)
 
 
-def encode_response_frame(api_key: int, correlation_id: int, payload: bytes) -> bytes:
-    return encode_frame(api_key, correlation_id, payload)
+def encode_response_frame(
+    api_key: int,
+    correlation_id: int,
+    payload: bytes,
+    version: int = CURRENT_VERSION,
+) -> bytes:
+    return encode_frame(api_key, correlation_id, payload, version=version)
 
 
-def encode_frame(api_key: int, correlation_id: int, payload: bytes) -> bytes:
+def encode_frame(
+    api_key: int,
+    correlation_id: int,
+    payload: bytes,
+    version: int = CURRENT_VERSION,
+) -> bytes:
+    if version not in SUPPORTED_VERSIONS:
+        raise WaveMQProtocolError(f"unsupported version {version}")
     payload = payload or b""
     header = struct.pack(
         ">Ihhih",
         0,
         int(api_key),
-        CURRENT_VERSION,
+        int(version),
         int(correlation_id),
         0,
     )
@@ -123,17 +143,22 @@ def decode_response_frame(stream: BinaryIO) -> tuple[int, int, bytes]:
     return decode_frame(stream)
 
 
-def decode_frame(stream: BinaryIO) -> tuple[int, int, bytes]:
+def decode_frame_with_version(stream: BinaryIO) -> tuple[int, int, int, bytes]:
     header = _read_exact(stream, FRAME_HEADER_SIZE)
     length, api_key, version, correlation_id, _flags = struct.unpack(">Ihhih", header)
     if length < FRAME_HEADER_SIZE - 4:
         raise WaveMQProtocolError(f"invalid frame length {length}")
     if length > MAX_FRAME_LENGTH:
         raise WaveMQProtocolError(f"frame length {length} exceeds max {MAX_FRAME_LENGTH}")
-    if version != CURRENT_VERSION:
+    if version not in SUPPORTED_VERSIONS:
         raise WaveMQProtocolError(f"unsupported version {version}")
     payload_len = length - (FRAME_HEADER_SIZE - 4)
     payload = _read_exact(stream, payload_len) if payload_len else b""
+    return api_key, version, correlation_id, payload
+
+
+def decode_frame(stream: BinaryIO) -> tuple[int, int, bytes]:
+    api_key, _version, correlation_id, payload = decode_frame_with_version(stream)
     return api_key, correlation_id, payload
 
 
@@ -250,12 +275,22 @@ def decode_produce_by_key_response(payload: bytes) -> ProduceByKeyResponseWire:
     return ProduceByKeyResponseWire(partition=partition, base_offset=base_offset, error=error)
 
 
-def encode_fetch_request(topic: str, partition: int, offset: int, max_bytes: int) -> bytes:
+def encode_fetch_request(
+    topic: str,
+    partition: int,
+    offset: int,
+    max_bytes: int,
+    max_wait_ms: int | None = None,
+) -> bytes:
     buf = io.BytesIO()
     _write_string(buf, topic)
     _write_int32(buf, partition)
     _write_int64(buf, offset)
     _write_int32(buf, max_bytes)
+    if max_wait_ms is not None:
+        if max_wait_ms < 0:
+            raise ValueError("max_wait_ms must be >= 0")
+        _write_int32(buf, max_wait_ms)
     return buf.getvalue()
 
 
@@ -267,6 +302,19 @@ def decode_fetch_request(payload: bytes) -> tuple[str, int, int, int]:
     max_bytes = _read_int32(stream)
     _ensure_eof(stream)
     return topic, partition, offset, max_bytes
+
+
+def decode_fetch_request_v1(payload: bytes) -> tuple[str, int, int, int, int]:
+    stream = io.BytesIO(payload)
+    topic = _read_string(stream)
+    partition = _read_int32(stream)
+    offset = _read_int64(stream)
+    max_bytes = _read_int32(stream)
+    max_wait_ms = _read_int32(stream)
+    if max_wait_ms < 0:
+        raise WaveMQProtocolError(f"invalid max_wait_ms {max_wait_ms}")
+    _ensure_eof(stream)
+    return topic, partition, offset, max_bytes, max_wait_ms
 
 
 def encode_fetch_response(records: Sequence[Record], high_watermark: int, error: int) -> bytes:

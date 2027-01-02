@@ -13,7 +13,7 @@ from urllib.parse import parse_qs, urlparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
 
-from wavemq import Header, Record, TopicExistsError, UnsupportedFeatureError, WaveMQClient  # noqa: E402
+from wavemq import Header, Record, TopicExistsError, UnsupportedFeatureError, WaveMQClient, WaveMQConnectionError  # noqa: E402
 from wavemq.models import (  # noqa: E402
     CreateTopicResult,
     FetchCommittedResult,
@@ -33,10 +33,14 @@ from wavemq.protocol import (  # noqa: E402
     API_KEY_PING,
     API_KEY_PRODUCE,
     API_KEY_PRODUCE_BY_KEY,
+    VERSION_V0,
+    VERSION_V1,
     decode_commit_offset_request,
     decode_create_topic_request,
     decode_fetch_committed_request,
     decode_fetch_request,
+    decode_fetch_request_v1,
+    decode_frame_with_version,
     decode_list_offsets_request,
     decode_metadata_request,
     decode_produce_by_key_request,
@@ -62,6 +66,7 @@ class FakeWaveMQServer:
         self._stop = threading.Event()
         self._ready = threading.Event()
         self.error: BaseException | None = None
+        self.request_versions: list[tuple[int, int]] = []
         self._thread = threading.Thread(target=self._serve, daemon=True)
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -98,12 +103,20 @@ class FakeWaveMQServer:
             reader = conn.makefile("rb")
             while not self._stop.is_set():
                 try:
-                    api_key, correlation_id, payload = decode_request_frame(reader)
+                    api_key, version, correlation_id, payload = decode_frame_with_version(reader)
                 except Exception:
                     break
                 try:
+                    self.request_versions.append((api_key, version))
                     response_api_key, response_payload = self._handler(api_key, payload)
-                    conn.sendall(encode_response_frame(response_api_key, correlation_id, response_payload))
+                    conn.sendall(
+                        encode_response_frame(
+                            response_api_key,
+                            correlation_id,
+                            response_payload,
+                            version=version,
+                        )
+                    )
                 except BaseException as exc:  # pragma: no cover - stored for assertion
                     self.error = exc
                     break
@@ -645,7 +658,7 @@ class ClientTests(unittest.TestCase):
                     on_record=lambda record: seen.append(record.offset),
                 )
 
-            fetch.assert_called_once_with("demo", 0, 5, max_bytes=1_048_576)
+            fetch.assert_called_once_with("demo", 0, 5, max_bytes=1_048_576, max_wait_ms=0)
             self.assertEqual([5, 6], seen)
             self.assertEqual(2, len(result.records))
             self.assertEqual(5, result.start_offset)
@@ -659,6 +672,217 @@ class ClientTests(unittest.TestCase):
                 ],
                 commit_offset.call_args_list,
             )
+        finally:
+            client.close()
+
+    def test_tcp_fetch_long_poll_uses_v1_and_restores_socket_timeout(self) -> None:
+        received_payloads: list[bytes] = []
+
+        def handler(api_key, payload):
+            if api_key == API_KEY_FETCH:
+                received_payloads.append(payload)
+                return api_key, encode_fetch_response((Record(offset=5, value=b"lp"),), high_watermark=5, error=0)
+            raise AssertionError(f"unexpected api key {api_key}")
+
+        server = FakeWaveMQServer(handler)
+        recorded_timeouts: list[float] = []
+        real_create_connection = socket.create_connection
+
+        class _TimeoutSpySocket:
+            def __init__(self, inner: socket.socket) -> None:
+                self._inner = inner
+
+            def settimeout(self, value: float) -> None:
+                recorded_timeouts.append(value)
+                self._inner.settimeout(value)
+
+            def __getattr__(self, name: str):
+                return getattr(self._inner, name)
+
+        def spying_create_connection(*args, **kwargs):
+            return _TimeoutSpySocket(real_create_connection(*args, **kwargs))
+
+        try:
+            with (
+                mock.patch("wavemq.client.socket.create_connection", side_effect=spying_create_connection),
+                WaveMQClient(server.broker, timeout=1.0) as client,
+            ):
+                fetched = client.fetch("demo", 0, 5, max_wait_ms=500)
+                self.assertEqual([5], [record.offset for record in fetched.records])
+                self.assertEqual(b"lp", fetched.records[0].value)
+                self.assertEqual(5, fetched.high_watermark)
+                self.assertEqual([(API_KEY_FETCH, VERSION_V1)], server.request_versions)
+                self.assertEqual(("demo", 0, 5, 1_048_576, 500), decode_fetch_request_v1(received_payloads[0]))
+                self.assertEqual([1.0, 2.5, 1.0], recorded_timeouts)
+
+                # Zero max_wait_ms stays on v0 with 4-field payload and no timeout override.
+                fetched_v0 = client.fetch("demo", 0, 5, max_wait_ms=0)
+                self.assertEqual([5], [record.offset for record in fetched_v0.records])
+                self.assertEqual([(API_KEY_FETCH, VERSION_V1), (API_KEY_FETCH, VERSION_V0)], server.request_versions)
+                self.assertEqual(("demo", 0, 5, 1_048_576), decode_fetch_request(received_payloads[1]))
+                self.assertEqual([1.0, 2.5, 1.0], recorded_timeouts)
+        finally:
+            server.close()
+            server.assert_ok()
+
+    def test_fetch_rejects_negative_max_wait_ms(self) -> None:
+        for transport in ("tcp", "http"):
+            client = WaveMQClient("127.0.0.1:1", transport=transport)
+            try:
+                with self.assertRaises(ValueError):
+                    client.fetch("demo", 0, 0, max_wait_ms=-1)
+            finally:
+                client.close()
+
+    def test_http_fetch_ignores_max_wait_ms(self) -> None:
+        server = FakeWaveMQHTTPServer()
+        try:
+            with WaveMQClient(server.broker, transport="http", metadata_ttl=60.0) as client:
+                produced = client.produce(
+                    "demo",
+                    [Record(key=b"demo-key", value=b"hello", content_type="text/plain")],
+                )
+                fetched = client.fetch("demo", 0, offset=produced.base_offset, max_wait_ms=500)
+                self.assertEqual(1, len(fetched.records))
+                self.assertEqual(b"hello", fetched.records[0].value)
+        finally:
+            server.close()
+
+    def test_tcp_fetch_long_poll_handles_connection_error_during_timeout_restore(self) -> None:
+        def handler(api_key, payload):
+            raise ConnectionResetError("drop")
+
+        server = FakeWaveMQServer(handler)
+        try:
+            with WaveMQClient(server.broker, timeout=1.0) as client:
+                with self.assertRaises(WaveMQConnectionError):
+                    client.fetch("demo", 0, 5, max_wait_ms=500)
+        finally:
+            server.close()
+
+    def test_consume_poll_tcp_long_poll_forwards_max_wait_and_skips_sleep(self) -> None:
+        client = WaveMQClient("127.0.0.1:1")
+        try:
+            responses = [
+                FetchResult(records=(), high_watermark=4),
+                FetchResult(records=(Record(offset=5, value=b"a"),), high_watermark=6),
+                FetchResult(records=(Record(offset=6, value=b"b"),), high_watermark=6),
+            ]
+            with (
+                mock.patch.object(client, "fetch", side_effect=responses) as fetch,
+                mock.patch("wavemq.client.time.sleep") as sleep,
+            ):
+                result = client.consume_poll(
+                    "g",
+                    "demo",
+                    0,
+                    next_offset=5,
+                    max_messages=2,
+                    poll_interval=0.25,
+                    max_wait_ms=500,
+                    commit=False,
+                )
+
+            self.assertEqual([5, 6], [record.offset for record in result.records])
+            self.assertEqual(7, result.next_offset)
+            self.assertEqual(
+                [
+                    mock.call("demo", 0, 5, max_bytes=1_048_576, max_wait_ms=500),
+                    mock.call("demo", 0, 5, max_bytes=1_048_576, max_wait_ms=500),
+                    mock.call("demo", 0, 6, max_bytes=1_048_576, max_wait_ms=500),
+                ],
+                fetch.call_args_list,
+            )
+            sleep.assert_not_called()
+        finally:
+            client.close()
+
+    def test_consume_poll_tcp_long_poll_stops_when_caught_up(self) -> None:
+        client = WaveMQClient("127.0.0.1:1")
+        try:
+            with (
+                mock.patch.object(
+                    client,
+                    "fetch",
+                    return_value=FetchResult(records=(), high_watermark=4),
+                ) as fetch,
+                mock.patch("wavemq.client.time.sleep") as sleep,
+            ):
+                result = client.consume_poll(
+                    "g",
+                    "demo",
+                    0,
+                    next_offset=5,
+                    poll_interval=0.25,
+                    max_wait_ms=500,
+                    commit=False,
+                    stop_when_caught_up=True,
+                )
+            self.assertEqual((), result.records)
+            self.assertEqual(5, result.next_offset)
+            self.assertEqual(4, result.high_watermark)
+            fetch.assert_called_once_with("demo", 0, 5, max_bytes=1_048_576, max_wait_ms=500)
+            sleep.assert_not_called()
+
+            with (
+                mock.patch.object(
+                    client,
+                    "fetch",
+                    return_value=FetchResult(records=(Record(offset=5, value=b"a"),), high_watermark=5),
+                ) as fetch,
+                mock.patch("wavemq.client.time.sleep") as sleep,
+            ):
+                result = client.consume_poll(
+                    "g",
+                    "demo",
+                    0,
+                    next_offset=5,
+                    poll_interval=0.25,
+                    max_wait_ms=500,
+                    commit=False,
+                    stop_when_caught_up=True,
+                )
+            self.assertEqual([5], [record.offset for record in result.records])
+            self.assertEqual(6, result.next_offset)
+            fetch.assert_called_once_with("demo", 0, 5, max_bytes=1_048_576, max_wait_ms=500)
+            sleep.assert_not_called()
+        finally:
+            client.close()
+
+    def test_consume_poll_tcp_long_poll_sleeps_on_connection_error(self) -> None:
+        client = WaveMQClient("127.0.0.1:1")
+        try:
+            with (
+                mock.patch.object(
+                    client,
+                    "fetch",
+                    side_effect=[
+                        WaveMQConnectionError("dropped"),
+                        FetchResult(records=(), high_watermark=4),
+                    ],
+                ),
+                mock.patch("wavemq.client.time.sleep") as sleep,
+            ):
+                result = client.consume_poll(
+                    "g",
+                    "demo",
+                    0,
+                    next_offset=5,
+                    poll_interval=0.25,
+                    max_wait_ms=500,
+                    commit=False,
+                    stop_when_caught_up=True,
+                )
+            self.assertEqual((), result.records)
+            sleep.assert_called_once_with(0.25)
+        finally:
+            client.close()
+
+    def test_consume_poll_rejects_negative_max_wait_ms(self) -> None:
+        client = WaveMQClient("127.0.0.1:1")
+        try:
+            with self.assertRaises(ValueError):
+                client.consume_poll("g", "demo", 0, next_offset=0, max_wait_ms=-1)
         finally:
             client.close()
 
