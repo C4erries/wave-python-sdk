@@ -13,7 +13,7 @@ from urllib.parse import parse_qs, urlparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
 
-from wavemq import Header, Record, TopicExistsError, UnsupportedFeatureError, WaveMQClient, WaveMQConnectionError  # noqa: E402
+from wavemq import Header, Record, TopicExistsError, UnsupportedFeatureError, WaveMQClient, WaveMQConnectionError, WaveMQProtocolError  # noqa: E402
 from wavemq.models import (  # noqa: E402
     CreateTopicResult,
     FetchCommittedResult,
@@ -770,6 +770,7 @@ class ClientTests(unittest.TestCase):
             ]
             with (
                 mock.patch.object(client, "fetch", side_effect=responses) as fetch,
+                mock.patch("wavemq.client.time.monotonic", side_effect=[0.0, 0.5, 0.5, 0.5]),
                 mock.patch("wavemq.client.time.sleep") as sleep,
             ):
                 result = client.consume_poll(
@@ -885,6 +886,192 @@ class ClientTests(unittest.TestCase):
                 client.consume_poll("g", "demo", 0, next_offset=0, max_wait_ms=-1)
         finally:
             client.close()
+
+    def test_tcp_clean_eof_closes_transport_and_raises_connection_error(self) -> None:
+        connections = {"count": 0}
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind(("127.0.0.1", 0))
+        sock.listen(2)
+        host, port = sock.getsockname()
+
+        def serve() -> None:
+            try:
+                conn1, _ = sock.accept()
+                connections["count"] += 1
+                with conn1, conn1.makefile("rb") as reader:
+                    decode_frame_with_version(reader)
+                    # Clean TCP FIN with no response bytes.
+
+                conn2, _ = sock.accept()
+                connections["count"] += 1
+                with conn2, conn2.makefile("rb") as reader:
+                    api_key, version, correlation_id, _ = decode_frame_with_version(reader)
+                    conn2.sendall(
+                        encode_response_frame(api_key, correlation_id, encode_ping_response(0), version=version)
+                    )
+            except OSError:
+                pass
+
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        try:
+            with WaveMQClient(f"{host}:{port}", timeout=2.0) as client:
+                with self.assertRaises(WaveMQConnectionError):
+                    client.ping()
+                self.assertGreaterEqual(client.ping().rtt_ms, 0.0)
+                self.assertEqual(2, connections["count"])
+        finally:
+            sock.close()
+            thread.join(timeout=5)
+
+    def test_tcp_protocol_error_remains_protocol_error(self) -> None:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind(("127.0.0.1", 0))
+        sock.listen(1)
+        host, port = sock.getsockname()
+
+        def serve() -> None:
+            try:
+                conn, _ = sock.accept()
+                with conn, conn.makefile("rb") as reader:
+                    decode_frame_with_version(reader)
+                    bad_frame = bytearray(encode_frame(API_KEY_PING, 1, encode_ping_response(0)))
+                    bad_frame[6:8] = (99).to_bytes(2, "big", signed=True)
+                    conn.sendall(bytes(bad_frame))
+            except OSError:
+                pass
+
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        try:
+            with WaveMQClient(f"{host}:{port}", timeout=2.0) as client:
+                with self.assertRaises(WaveMQProtocolError) as ctx:
+                    client.ping()
+                self.assertNotIsInstance(ctx.exception, WaveMQConnectionError)
+        finally:
+            sock.close()
+            thread.join(timeout=5)
+
+    def test_consume_poll_stops_when_caught_up_on_empty_partition(self) -> None:
+        client = WaveMQClient("127.0.0.1:1")
+        try:
+            with (
+                mock.patch.object(
+                    client,
+                    "fetch",
+                    side_effect=[
+                        FetchResult(records=(), high_watermark=-1),
+                        AssertionError("consume_poll did not stop on empty partition"),
+                    ],
+                ) as fetch,
+                mock.patch("wavemq.client.time.sleep") as sleep,
+            ):
+                result = client.consume_poll(
+                    "g",
+                    "demo",
+                    0,
+                    next_offset=0,
+                    poll_interval=0.25,
+                    max_wait_ms=500,
+                    commit=False,
+                    stop_when_caught_up=True,
+                )
+            self.assertEqual((), result.records)
+            self.assertEqual(0, result.next_offset)
+            self.assertEqual(-1, result.high_watermark)
+            fetch.assert_called_once_with("demo", 0, 0, max_bytes=1_048_576, max_wait_ms=500)
+            sleep.assert_not_called()
+        finally:
+            client.close()
+
+    def test_consume_poll_tcp_long_poll_sleeps_on_fast_empty_response(self) -> None:
+        client = WaveMQClient("127.0.0.1:1")
+        try:
+            responses = [
+                FetchResult(records=(), high_watermark=5),
+                FetchResult(records=(Record(offset=5, value=b"a"),), high_watermark=5),
+            ]
+            # First empty fetch takes 0.05s (< poll_interval=0.25s) -> sleep(0.20).
+            # Second fetch returns a record.
+            with (
+                mock.patch.object(client, "fetch", side_effect=responses),
+                mock.patch("wavemq.client.time.monotonic", side_effect=[10.0, 10.05, 10.25]),
+                mock.patch("wavemq.client.time.sleep") as sleep,
+            ):
+                result = client.consume_poll(
+                    "g",
+                    "demo",
+                    0,
+                    next_offset=5,
+                    max_messages=1,
+                    poll_interval=0.25,
+                    max_wait_ms=500,
+                    commit=False,
+                )
+            self.assertEqual([5], [record.offset for record in result.records])
+            sleep.assert_called_once()
+            self.assertAlmostEqual(0.20, sleep.call_args.args[0], places=6)
+        finally:
+            client.close()
+
+    def test_tcp_settimeout_override_oserror_raises_connection_error_and_closes(self) -> None:
+        closed = {"socket": False, "reader": False}
+        timeout_calls: list[float] = []
+
+        class _FakeReader:
+            def close(self) -> None:
+                closed["reader"] = True
+
+        class _FakeSocket:
+            def settimeout(self, value: float) -> None:
+                timeout_calls.append(value)
+                if value > 1.0:
+                    raise OSError("settimeout failed")
+                if len(timeout_calls) > 1:
+                    raise OSError("restore failed")
+
+            def makefile(self, mode: str) -> _FakeReader:
+                return _FakeReader()
+
+            def sendall(self, data: bytes) -> None:
+                raise AssertionError("sendall should not be called after settimeout error")
+
+            def close(self) -> None:
+                closed["socket"] = True
+
+        with (
+            mock.patch("wavemq.client.socket.create_connection", return_value=_FakeSocket()),
+            WaveMQClient("127.0.0.1:9999", timeout=1.0) as client,
+        ):
+            with self.assertRaises(WaveMQConnectionError):
+                client.fetch("demo", 0, 0, max_wait_ms=500)
+            self.assertTrue(closed["reader"])
+            self.assertTrue(closed["socket"])
+            self.assertEqual([1.0, 2.5, 1.0], timeout_calls)
+
+    def test_tcp_close_waits_for_lock_during_request(self) -> None:
+        client = WaveMQClient("127.0.0.1:9999", timeout=1.0)
+        transport = client._transport
+        close_done = threading.Event()
+
+        def call_close() -> None:
+            client.close()
+            close_done.set()
+
+        transport._lock.acquire()
+        thread = threading.Thread(target=call_close, daemon=True)
+        try:
+            thread.start()
+            self.assertFalse(
+                close_done.wait(timeout=0.1),
+                "close() must wait for _lock instead of racing request()",
+            )
+        finally:
+            transport._lock.release()
+            thread.join(timeout=5)
+        self.assertTrue(close_done.is_set())
 
 
 if __name__ == "__main__":

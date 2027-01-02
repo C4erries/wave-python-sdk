@@ -37,6 +37,10 @@ MAX_FRAME_LENGTH = 16 << 20
 MAX_ITEM_COUNT = 100_000
 
 
+class _ConnectionClosedError(WaveMQProtocolError):
+    """Internal signal for EOF while reading a frame from a transport stream."""
+
+
 @dataclass(frozen=True, slots=True)
 class PingResponseWire:
     error: int
@@ -541,10 +545,15 @@ def decode_record(stream: BinaryIO) -> Record:
 def _read_exact(stream: BinaryIO, size: int) -> bytes:
     if size < 0:
         raise WaveMQProtocolError("negative size")
-    data = stream.read(size)
-    if data is None or len(data) != size:
-        raise WaveMQProtocolError("unexpected end of stream")
-    return data
+    if size == 0:
+        return b""
+    buf = bytearray()
+    while len(buf) < size:
+        chunk = stream.read(size - len(buf))
+        if not chunk:
+            raise _ConnectionClosedError("unexpected end of stream")
+        buf.extend(chunk)
+    return bytes(buf)
 
 
 def _read_struct(fmt: str, payload: bytes) -> tuple[int, ...]:

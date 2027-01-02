@@ -51,6 +51,7 @@ from .protocol import (
     API_KEY_PRODUCE_BY_KEY,
     VERSION_V0,
     VERSION_V1,
+    _ConnectionClosedError,
     decode_commit_offset_response,
     decode_create_topic_response,
     decode_fetch_committed_response,
@@ -92,6 +93,10 @@ class _TcpTransport:
         return self._broker
 
     def close(self) -> None:
+        with self._lock:
+            self._close_locked()
+
+    def _close_locked(self) -> None:
         reader = self._reader
         self._reader = None
         sock = self._sock
@@ -121,18 +126,18 @@ class _TcpTransport:
             correlation_id = self._corr
             frame = encode_frame(api_key, correlation_id, payload, version=version)
             timeout_raised = timeout_override is not None and timeout_override > self._timeout
-            if timeout_raised:
-                sock.settimeout(timeout_override)
             try:
+                if timeout_raised:
+                    sock.settimeout(timeout_override)
                 sock.sendall(frame)
                 resp_api_key, resp_corr, resp_payload = decode_frame(self._reader)
-            except OSError as exc:
-                self.close()
+            except (OSError, _ConnectionClosedError) as exc:
+                self._close_locked()
                 raise WaveMQConnectionError("tcp request failed", broker=self._broker) from exc
             finally:
-                if timeout_raised and self._sock is not None:
+                if timeout_raised:
                     try:
-                        self._sock.settimeout(self._timeout)
+                        sock.settimeout(self._timeout)
                     except OSError:
                         pass
 
@@ -696,6 +701,7 @@ class WaveMQClient:
         long_polling = self._transport_name == "tcp" and max_wait_ms > 0
 
         while max_messages <= 0 or len(collected) < max_messages:
+            fetch_started = time.monotonic()
             try:
                 fetched = self.fetch(
                     topic,
@@ -712,9 +718,13 @@ class WaveMQClient:
             visible = tuple(record for record in fetched.records if record.offset >= next_offset)
 
             if not fetched.records:
-                if stop_when_caught_up and fetched.high_watermark >= 0 and next_offset > fetched.high_watermark:
+                if stop_when_caught_up and (fetched.high_watermark < 0 or next_offset > fetched.high_watermark):
                     break
-                if not long_polling:
+                if long_polling:
+                    elapsed = time.monotonic() - fetch_started
+                    if elapsed < poll_interval:
+                        time.sleep(poll_interval - elapsed)
+                else:
                     time.sleep(poll_interval)
                 continue
 
